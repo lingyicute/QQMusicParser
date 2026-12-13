@@ -901,8 +901,8 @@ const api = (server,type,id) => `https://vercel-meting-api.musifei.org/api?serve
 
 /* ================= 收集库相关 =================
  * - 页面加载后立即静默拉取 list.txt，存入 musicdbList。
- * - 播放地址：先查收集库（命中即播），但给收集库 6 秒起播预算：
- *     超过 6 秒还没出声 → 中断到收集库的连接，自动改走在线源；
+ * - 播放地址：先查收集库（命中即播），但给收集库起播预算（第一次 12 秒、第二次 20 秒）：
+ *     超过预算还没出声 → 中断到收集库的连接，自动改走在线源；
  *     在线源播放出任何问题 → 回退收集库（两个方向各只回退一次）。
  * - 封面 / 歌词：仍为在线优先、收集库兜底。
  * - 上报前先查 musicdbList，已收集的不上报。
@@ -921,12 +921,22 @@ const MUSICDB_TIMEOUT = 6000;       // 收集库单次请求超时：超时视�
 const MUSICDB_LIST_TIMEOUT = 10000; // list.txt 体积随收录增长，单独放宽（含正文下载）
 
 /* ===== 播放源回退策略 =====
- * - 收集库：从点击起 6 秒内没能真正出声（info.json 查询 + 音频缓冲共用这份预算）
+ * - 收集库：从点击起在起播预算内没能真正出声（info.json 查询 + 音频缓冲共用这份预算）
  *           → 中断到收集库的连接，自动改走在线源；
  * - 在线源：解析失败 / 播放报错 / 起播超时 → 回退收集库；
+ * - 起播预算：两个源统一，第一次尝试 12 秒、回退后的第二次尝试 20 秒
+ *   （以 opts.fallback / state.startIsFallback 标记“第二次尝试”）；
  * - 每个方向只回退一次（state.collectionFallbackDone / state.onlineFallbackDone）。 */
-const COLLECTION_START_TIMEOUT = 6000;  // 收集库 6 秒内必须起播，否则切在线源
-const ONLINE_START_TIMEOUT = 10000;     // 在线源起播超时，超过则回退收集库
+const COLLECTION_START_TIMEOUT_FIRST = 12000;  // 收集库第一次起播预算：12 秒内必须起播
+const COLLECTION_START_TIMEOUT_SECOND = 20000; // 收集库第二次（回退）起播预算：20 秒
+const ONLINE_START_TIMEOUT_FIRST = 12000;      // 在线源第一次起播预算：12 秒内必须起播
+const ONLINE_START_TIMEOUT_SECOND = 20000;     // 在线源第二次（回退）起播预算：20 秒
+function collectionStartTimeout(isFallback){
+  return isFallback ? COLLECTION_START_TIMEOUT_SECOND : COLLECTION_START_TIMEOUT_FIRST;
+}
+function onlineStartTimeout(isFallback){
+  return isFallback ? ONLINE_START_TIMEOUT_SECOND : ONLINE_START_TIMEOUT_FIRST;
+}
 
 let musicdbList = new Set();        // 已收集集合：每项为【歌名-歌手】
 let musicdbListLoaded = false;      // list.txt 是否成功加载过
@@ -1057,7 +1067,7 @@ async function getCollectionAudioUrl(song){
   }catch(_){ return null; }
 }
 
-/* 带「6 秒预算」的收集库查询：
+/* 带「起播预算」的收集库查询（预算由 deadline 决定，第一次 12 秒 / 第二次 20 秒）：
  * info.json 查询与随后的音频缓冲共用同一份预算，先超预算就先认失败（超时返回 null，未收录返回 ""）。
  * 被放弃的查询仍在后台继续（体积很小），结果会进缓存，供在线源失败后的回退直接命中。 */
 function getCollectionAudioUrlWithin(song, deadline){
@@ -1429,9 +1439,10 @@ const dlgStatus=$("#dlgStatus"), dlgStatusText=$("#dlgStatusText");
 let seeking=false;
 
 /* ================= 起播看门狗 & 播放源回退 =================
- * 规则（超时常量见文件上方的 COLLECTION_START_TIMEOUT / ONLINE_START_TIMEOUT）：
- *  - 收集库：从点击起 6 秒内没能真正出声 → 中断到收集库的连接，改走在线源；
+ * 规则（超时常量见文件上方的 *_START_TIMEOUT_FIRST / *_START_TIMEOUT_SECOND）：
+ *  - 收集库：从点击起在起播预算内没能真正出声 → 中断到收集库的连接，改走在线源；
  *  - 在线源：解析失败 / 播放报错 / 起播超时 → 回退收集库；
+ *  - 起播预算：第一次尝试 12 秒、回退后的第二次尝试 20 秒（在线源与收集库统一）；
  *  - 两个方向各只回退一次（state.collectionFallbackDone / state.onlineFallbackDone），防来回死循环。
  */
 let startWatchdog = 0;                       // 当前「必须起播」的计时器
@@ -1501,7 +1512,7 @@ function handleSourceFailure(reason){
   return true;
 }
 
-/* 收集库 6 秒没起播 → 中断连接改在线源；若收集库已是二次尝试，则放弃并跳曲 */
+/* 收集库在起播预算内没起播 → 中断连接改在线源；若收集库已是二次尝试，则放弃并跳曲 */
 function onCollectionStartTimeout(token){
   if(token !== state.token || !state.playingFromCollection) return;
   if(mediaStarted()) return;                       // 已经出声（事件迟到 / 用户已暂停）→ 不换源
@@ -1518,7 +1529,7 @@ function onCollectionStartTimeout(token){
   state.collectionFallbackDone = true;
   stopAudio();                                  // 关键：中断到收集库的连接（含在途缓冲）
   dlgStatus.classList.remove("show");
-  snack("收集库 6 秒内未能起播，已回退到在线解析");
+  snack("收集库 " + (collectionStartTimeout(state.startIsFallback) / 1000) + " 秒内未能起播，已回退到在线解析");
   playAt(state.currentIndex, true, { fallback:true, skipCollection:true });
 }
 
@@ -1560,8 +1571,8 @@ function togglePlayback(){
     state.userPaused = false;
     /* 从「还没起播过」的状态恢复播放：重新挂上看门狗，仍然卡住就按原策略换源 */
     if(!mediaStarted()){
-      if(state.playingFromCollection) armStartWatchdog(t, COLLECTION_START_TIMEOUT, ()=>onCollectionStartTimeout(t));
-      else                            armStartWatchdog(t, ONLINE_START_TIMEOUT,    ()=>onOnlineStartTimeout(t));
+      if(state.playingFromCollection) armStartWatchdog(t, collectionStartTimeout(state.startIsFallback), ()=>onCollectionStartTimeout(t));
+      else                            armStartWatchdog(t, onlineStartTimeout(state.startIsFallback),    ()=>onOnlineStartTimeout(t));
     }
     audio.play().catch(err=>{
       if(t !== state.token) return;
@@ -1840,7 +1851,8 @@ const state = {
   playingFromCollection:false, // 当前播放地址是否来自收集库（文件异常时回退音乐源用）
   collectionFallbackDone:false, // 本曲是否已从「收集库」回退到「在线源」（只回退一次，防循环）
   onlineFallbackDone:false,     // 本曲是否已从「在线源」回退到「收集库」（只回退一次，防循环）
-  userPaused:false              // 用户手动按了暂停：回退换源时不要自动续播
+  userPaused:false,             // 用户手动按了暂停：回退换源时不要自动续播
+  startIsFallback:false         // 当前尝试是否回退后的第二次尝试（决定起播预算：12 秒 / 20 秒）
 };
 
 /* ================= Play Mode Switch ================= */
@@ -2087,6 +2099,7 @@ async function playAt(index, auto=false, opts={}){
   setPlayUI("loading");
   dlgStatus.classList.remove("show");
   state.playingFromCollection = false;                    // 每次尝试重新判定播放来源
+  state.startIsFallback = !!opts.fallback;                // 本次是第一次还是第二次（回退）尝试，决定起播预算
   stopAudio();                                            // 先中断上一首 / 上一个源的连接，避免 syncMini / 歌词读取到旧状态
   if(!opts.fallback){                                     // 只有新的一次播放才重置回退记录与封面/歌词（回退时保留，防闪烁与死循环）
     const songToken = ++state.songToken;
@@ -2100,14 +2113,14 @@ async function playAt(index, auto=false, opts={}){
     syncMini();
   }
 
-  /* 收集库「6 秒内必须起播」的总预算：从本次播放进入起算，包含 info.json 查询与音频缓冲 */
-  const collectionDeadline = Date.now() + COLLECTION_START_TIMEOUT;
+  /* 收集库起播总预算（第一次 12 秒 / 第二次 20 秒）：从本次播放进入起算，包含 info.json 查询与音频缓冲 */
+  const collectionDeadline = Date.now() + collectionStartTimeout(opts.fallback);
 
   let url = "";
   let fromCollection = false;
 
   /* ① 收集库优先：命中即播（info.json 结果已缓存，命中时通常无需等网络）
-   *    超过 6 秒预算即视为失败，不在这里干等 */
+   *    超过起播预算即视为失败，不在这里干等 */
   if(!opts.skipCollection){
     dlgStatus.classList.add("show");
     dlgStatusText.textContent = "正在查询收集库…";
@@ -2161,7 +2174,7 @@ async function playAt(index, auto=false, opts={}){
   }else{
     dlgStatusText.textContent = "正在解析歌曲播放链接…";
     startAudio(token, url);
-    if(!state.userPaused) armStartWatchdog(token, ONLINE_START_TIMEOUT, ()=>onOnlineStartTimeout(token));
+    if(!state.userPaused) armStartWatchdog(token, onlineStartTimeout(opts.fallback), ()=>onOnlineStartTimeout(token));
   }
   if(state.userPaused){
     /* 用户在上一个源加载途中按了暂停：换源但不自动续播，等他点播放 */
